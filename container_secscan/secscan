@@ -1,0 +1,354 @@
+#!/usr/bin/env bash
+# secscan: SBOM, vulnerability scan and risk report for any container image in the local Docker engine.
+# Run ./secscan help for usage; README.md explains the workflow.
+set -euo pipefail
+umask 077   # scan results describe weaknesses: keep them readable by the owner only
+
+root=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+lib=$root/lib
+docker=${DOCKER:-docker}
+reports=${SECSCAN_REPORTS:-$root/reports}
+cache=${SECSCAN_CACHE:-$root/.cache/trivy}
+timeout=${SECSCAN_TIMEOUT:-30m}
+offline=${SECSCAN_OFFLINE:-0}
+want=$(awk '$1 == "version" { print $2 }' "$root/trivy.lock")
+trivy=${SECSCAN_TRIVY:-$root/tools/trivy-$want/trivy}
+
+die()  { echo "錯誤：$*" >&2; exit 1; }
+warn() { echo "警告：$*" >&2; }
+info() { echo "==> $*" >&2; }
+
+usage() {
+  cat <<'EOF'
+用法：./secscan <指令> [選項]
+
+  doctor                 檢查執行環境
+  update-db              只更新 Trivy 弱點資料庫（供離線環境準備快取）
+  sbom   [選項] IMAGE     產生 SBOM
+  scan   [選項] IMAGE     掃描弱點、機密與錯誤設定，並產生待填的 assessment.json
+  all    [選項] IMAGE     依序執行 sbom 與 scan，結果放在同一個目錄
+  check  RUN_DIR         檢查 assessment.json 是否完整
+  report [--draft] RUN_DIR
+                         合併掃描結果與 assessment.json，產生 report.md
+                         --draft：允許未完成的評估，報告會標示為草稿
+
+選項：
+  --format F             SBOM 格式：spdx（預設）、cyclonedx、both
+  --sbom-extra FILE      把 Trivy 偵測不到的軟體補進 SPDX SBOM（見 examples/sbom-extra.json）
+  --context FILE         部署情境說明（見 examples/context.md），風險評估的依據
+  --assess-min LEVEL     須逐項評估的最低等級：CRITICAL、HIGH、MEDIUM、LOW、UNKNOWN（預設，全部評估）
+  --fail-on LEVELS       有這些等級的弱點時以結束碼 3 結束，例如 CRITICAL,HIGH
+
+環境變數：
+  SECSCAN_SUDO=auto|1|0  以 sudo 存取 Docker：auto（預設）沒有權限時才用、1 一律使用、0 不使用
+  SECSCAN_OFFLINE=1      不連網，使用快取內既有的弱點資料庫
+  SECSCAN_CACHE、SECSCAN_REPORTS、SECSCAN_TIMEOUT、SECSCAN_TRIVY、DOCKER
+EOF
+}
+
+# --- Privileges ---
+# Two ways to work without membership of the docker group:
+#   ./secscan ...        only docker and trivy run through sudo; result files are written by the calling user
+#   sudo ./secscan ...   everything runs as root; result files are handed back to the calling user on exit
+use_sudo=0 envfile='' run=''
+uid=$(id -u) owner=$(id -u) group=$(id -g)
+if [ "$uid" = 0 ] && [ -n "${SUDO_UID:-}" ]; then owner=$SUDO_UID group=${SUDO_GID:-$SUDO_UID}; fi
+
+# sudo drops the environment. Pass what Docker and Trivy need through a private file: this works with every sudo
+# policy and with sudo-rs, and keeps registry passwords out of the process list.
+as_root() {
+  if [ "$use_sudo" = 0 ]; then "$@"; return; fi
+  local v s=(sudo)
+  { : < /dev/tty; } 2>/dev/null || s=(sudo -n)   # no terminal: fail instead of waiting for a password
+  [ -n "$envfile" ] || envfile=$(mktemp)
+  for v in DOCKER_HOST TMPDIR HTTP_PROXY HTTPS_PROXY NO_PROXY http_proxy https_proxy no_proxy SSL_CERT_FILE SSL_CERT_DIR \
+           TRIVY_DB_REPOSITORY TRIVY_JAVA_DB_REPOSITORY TRIVY_CHECKS_BUNDLE_REPOSITORY \
+           TRIVY_USERNAME TRIVY_PASSWORD TRIVY_REGISTRY_TOKEN TRIVY_INSECURE; do
+    if [ -n "${!v:-}" ]; then printf 'export %s=%q\n' "$v" "${!v}"; fi
+  done > "$envfile"
+  "${s[@]}" bash -c '. "$1"; shift; exec "$@"' secscan "$envfile" "$@"
+}
+
+# mkdir -p that leaves every directory it creates with the calling user, also under "sudo ./secscan".
+make_dir() {
+  [ ! -d "$1" ] || return 0
+  make_dir "$(dirname "$1")"
+  mkdir "$1"
+  [ "$owner" = "$uid" ] || chown "$owner:$group" "$1"
+}
+
+# Root-owned files in the cache would break later runs without sudo. A cache that belongs to someone else is left alone.
+give_cache() {
+  if [ "$use_sudo" = 0 ] && [ "$owner" = "$uid" ]; then return 0; fi
+  if [ -d "$cache" ] && [ "$(stat -c %u "$cache")" = "$owner" ]; then as_root chown -R "$owner:$group" "$cache"; fi
+}
+
+finish() {
+  local rc=$?
+  trap - EXIT
+  if [ "$owner" != "$uid" ]; then
+    give_cache || true
+    [ -z "$run" ] || chown -R "$owner:$group" "$run" || true
+  fi
+  [ -z "$envfile" ] || rm -f "$envfile"
+  exit "$rc"
+}
+trap finish EXIT
+
+# --- Environment ---
+
+need() { command -v "$1" >/dev/null 2>&1 || die "找不到 $1，請先執行 ./install.sh --with-deps"; }
+
+check_trivy() {
+  [ -x "$trivy" ] || die "找不到 $trivy，請先執行 ./install.sh"
+  local got
+  got=$("$trivy" --version 2>/dev/null | awk '/^Version:/ { print $2; exit }' | tr -d '\r')
+  case $got in
+    0.69.4|0.69.5|0.69.6) die "Trivy $got 是 2026 年 3 月供應鏈攻擊（CVE-2026-33634）的受影響版本，請立即移除" ;;
+  esac
+  [ "$got" = "$want" ] || die "Trivy 版本為 ${got:-未知}，trivy.lock 指定 $want"
+}
+
+# Trivy does not need every TRIVY_* variable a user may have exported, and some (TRIVY_SEVERITY,
+# TRIVY_IGNORE_UNFIXED ...) would silently drop findings. Keep only mirrors and registry access.
+clean_trivy_env() {
+  local v
+  for v in $(compgen -e | grep '^TRIVY_' || true); do
+    case $v in
+      TRIVY_DB_REPOSITORY|TRIVY_JAVA_DB_REPOSITORY|TRIVY_CHECKS_BUNDLE_REPOSITORY) ;;
+      TRIVY_USERNAME|TRIVY_PASSWORD|TRIVY_REGISTRY_TOKEN|TRIVY_INSECURE) ;;
+      *) warn "忽略環境變數 $v，避免影響掃描結果"; unset "$v" ;;
+    esac
+  done
+}
+
+# Trivy talks to the daemon socket itself; take it from the active Docker context (rootless, remote ...).
+use_docker_context() {
+  if [ -z "${DOCKER_HOST:-}" ]; then
+    DOCKER_HOST=$(as_root "$docker" context inspect --format '{{.Endpoints.docker.Host}}') || die "無法讀取 Docker context"
+    export DOCKER_HOST
+  fi
+}
+
+# Decide whether Docker needs sudo. "auto" switches only on a permission error, so a stopped daemon is reported as such.
+connect_docker() {
+  local err
+  docker=$(command -v "$docker")   # absolute path: sudo may search a different PATH
+  case ${SECSCAN_SUDO:-auto} in
+    0) ;;
+    1) [ "$uid" = 0 ] || use_sudo=1 ;;
+    auto)
+      if [ "$uid" != 0 ] && ! err=$("$docker" info 2>&1 >/dev/null); then
+        case $err in *"permission denied"*) use_sudo=1 ;; esac
+      fi ;;
+    *) die "SECSCAN_SUDO 只接受 auto、1、0" ;;
+  esac
+  if [ "$use_sudo" = 1 ]; then
+    command -v sudo >/dev/null 2>&1 || die "目前使用者沒有 Docker 權限，也找不到 sudo"
+    info "以 sudo 存取 Docker（只用於 docker 與 trivy）"
+  fi
+  if ! as_root "$docker" info >/dev/null; then
+    if [ "$use_sudo" = 1 ]; then die "無法以 sudo 連線到 Docker daemon（sudo 驗證失敗、沒有終端機可輸入密碼，或服務未啟動）"; fi
+    die "無法連線到 Docker daemon（服務未啟動，或目前使用者沒有權限）"
+  fi
+}
+
+prepare() {
+  need jq; need "$docker"
+  check_trivy
+  clean_trivy_env
+  connect_docker
+  use_docker_context
+  make_dir "$cache"; make_dir "$reports"
+  cache=$(cd "$cache" && pwd); reports=$(cd "$reports" && pwd)
+}
+
+image_id() {
+  as_root "$docker" image inspect --format '{{.Id}}' "$1" 2>/dev/null && return 0
+  as_root "$docker" info >/dev/null 2>&1 || die "無法再連線到 Docker（sudo 驗證可能已過期），請重新執行"
+  die "本機沒有映像 $1，請先 docker pull 或建置（本工具不會自動下載）"
+}
+
+# Every scan uses the same flags. Config, ignore and secret-config files are disabled explicitly: Trivy would
+# otherwise pick them up from the current directory and hide findings without a trace in the report.
+# Results go to stdout, so the calling user owns the files even when Trivy runs through sudo.
+trivy_image() {
+  local net=() rc=0
+  if [ "$offline" = 1 ]; then net=(--skip-db-update --skip-java-db-update --skip-check-update --offline-scan); fi
+  as_root "$trivy" image --config '' --ignorefile '' --secret-config '' \
+    --image-src docker --cache-dir "$cache" --timeout "$timeout" \
+    --no-progress --disable-telemetry --skip-version-check ${net[@]+"${net[@]}"} "$@" || rc=$?
+  give_cache
+  return $rc
+}
+
+# --- Commands ---
+
+cmd_doctor() {
+  local bad=0 c
+  if [ -r /etc/os-release ]; then
+    local id ver
+    id=$(. /etc/os-release; echo "${ID:-}"); ver=$(. /etc/os-release; echo "${VERSION_ID:-0}")
+    if { [ "$id" = ubuntu ] && [ "${ver%%.*}" -ge 24 ]; } || { [ "$id" = debian ] && [ "${ver%%.*}" -ge 13 ]; }; then
+      echo "[OK]   作業系統 $id $ver"
+    else
+      echo "[注意] 作業系統 $id $ver 不在支援範圍（Ubuntu 24.04+、Debian 13+）"
+    fi
+  fi
+  for c in jq "$docker"; do
+    if command -v "$c" >/dev/null 2>&1; then echo "[OK]   $c"; else echo "[缺少] $c"; bad=1; fi
+  done
+  if (check_trivy) 2>/dev/null; then echo "[OK]   Trivy $want"; else echo "[缺少] Trivy $want（執行 ./install.sh）"; bad=1; fi
+  if command -v "$docker" >/dev/null 2>&1; then
+    envfile=$(mktemp)   # created here, not in the subshell, so finish() removes it
+    if (connect_docker); then echo "[OK]   Docker daemon 可連線"; else echo "[失敗] 無法連線到 Docker daemon"; bad=1; fi
+  fi
+  if [ -f "$cache/db/metadata.json" ]; then
+    echo "[OK]   弱點資料庫更新時間 $(jq -r .UpdatedAt "$cache/db/metadata.json" 2>/dev/null)"
+  else
+    echo "[注意] 尚無弱點資料庫，第一次掃描時會下載"
+  fi
+  return $bad
+}
+
+cmd_update_db() {
+  check_trivy; clean_trivy_env; make_dir "$cache"
+  "$trivy" image --config '' --download-db-only --cache-dir "$cache" --no-progress --disable-telemetry --skip-version-check
+  "$trivy" image --config '' --download-java-db-only --cache-dir "$cache" --no-progress --disable-telemetry --skip-version-check
+  info "弱點資料庫已更新：$cache"
+}
+
+do_sbom() {
+  if [ "$format" != cyclonedx ]; then
+    info "產生 SPDX SBOM"
+    trivy_image --format spdx-json "$image" > sbom.spdx.json.tmp
+    if [ -n "$extra" ]; then
+      jq --slurpfile extra "$extra" -f "$lib/sbom-extra.jq" sbom.spdx.json.tmp > sbom.spdx.json
+      rm sbom.spdx.json.tmp
+    else
+      mv sbom.spdx.json.tmp sbom.spdx.json
+    fi
+  fi
+  if [ "$format" != spdx ]; then
+    info "產生 CycloneDX SBOM"
+    trivy_image --format cyclonedx "$image" > sbom.cdx.json
+  fi
+}
+
+do_scan() {
+  info "掃描弱點、機密與錯誤設定"
+  trivy_image --scanners vuln,secret,misconfig --image-config-scanners misconfig,secret \
+    --list-all-pkgs --format json "$image" > scan.json
+  as_root "$trivy" version --config '' --cache-dir "$cache" --format json > trivy-version.json
+  jq -n --arg image "$image" --arg id "$id" --arg offline "$offline" --arg context "${context:+context.md}" \
+    --slurpfile t trivy-version.json \
+    '{image: $image, docker_image_id: $id, offline: ($offline == "1"), context: $context, trivy: $t[0]}' > meta.json
+  rm trivy-version.json
+  jq --arg min "$assess_min" -L "$lib" -f "$lib/components.jq" scan.json > components.json
+  jq -f "$lib/skeleton.jq" components.json > assessment.json
+  jq -r --slurpfile meta meta.json -L "$lib" -f "$lib/summary.jq" components.json
+}
+
+run_image() {
+  local do=$1; shift
+  format=spdx extra='' context='' assess_min=UNKNOWN image=''
+  local fail_on='' l
+  while [ $# -gt 0 ]; do
+    case $1 in
+      --format|--sbom-extra|--context|--assess-min|--fail-on) [ $# -ge 2 ] || die "$1 需要一個值" ;;
+    esac
+    case $1 in
+      --format) format=$2; shift 2 ;;
+      --sbom-extra) extra=$2; shift 2 ;;
+      --context) context=$2; shift 2 ;;
+      --assess-min) assess_min=$2; shift 2 ;;
+      --fail-on) fail_on=$2; shift 2 ;;
+      -*) die "未知選項 $1" ;;
+      *) [ -z "$image" ] || die "一次只能指定一個映像"; image=$1; shift ;;
+    esac
+  done
+  [ -n "$image" ] || die "請指定映像，例如 ./secscan $do nginx:1.29"
+  case $format in spdx|cyclonedx|both) ;; *) die "--format 只接受 spdx、cyclonedx、both" ;; esac
+  for l in "$assess_min" ${fail_on//,/ }; do
+    case $l in CRITICAL|HIGH|MEDIUM|LOW|UNKNOWN) ;; *) die "未知的等級 $l" ;; esac
+  done
+  if [ -n "$extra" ]; then
+    [ "$format" != cyclonedx ] || die "--sbom-extra 只支援 SPDX"
+    [ -r "$extra" ] || die "讀不到 $extra"
+    extra=$(cd "$(dirname "$extra")" && pwd)/$(basename "$extra")
+  fi
+  [ -z "$context" ] || [ -r "$context" ] || die "讀不到 $context"
+
+  prepare
+  id=$(image_id "$image")
+  local dir
+  dir=$reports/$(printf '%s' "$image" | tr '/:@' '___')/$(date +%Y%m%dT%H%M%S)
+  make_dir "$(dirname "$dir")"; mkdir "$dir" || die "無法建立結果目錄 $dir"
+  run=$dir   # from here on, finish() hands it back to the calling user
+  [ -z "$context" ] || cp "$context" "$run/context.md"
+  cd "$run"
+
+  if [ "$do" != scan ]; then do_sbom; fi
+  if [ "$do" != sbom ]; then do_scan; fi
+  # A rebuild or pull during the scan would mix two images in one result.
+  [ "$(image_id "$image")" = "$id" ] || die "掃描期間 $image 被更新，結果不可用，請重新執行"
+  info "結果目錄：$run"
+  [ "$do" = sbom ] && return 0
+
+  [ -n "$context" ] || warn "未提供 --context，風險評估會缺少部署情境依據"
+  info "下一步：依 docs/RISK-REPORT.md 填寫 assessment.json，再執行 ./secscan report \"$run\""
+  if [ -n "$fail_on" ] && jq -e --arg l "$fail_on" \
+      '[.components[] | select(.kind == "vuln") | .counts | to_entries[] | select(.key | IN($l | split(",")[])) | .value] | add // 0 | . > 0' \
+      components.json >/dev/null; then
+    warn "發現 $fail_on 等級的弱點"
+    exit 3
+  fi
+}
+
+run_dir() {
+  [ -d "$1" ] || die "找不到結果目錄 $1"
+  local f
+  for f in meta.json components.json assessment.json; do [ -f "$1/$f" ] || die "$1 缺少 $f，請先執行 scan"; done
+  jq empty "$1/assessment.json" || die "assessment.json 不是有效的 JSON"
+}
+
+# Prints one line per problem; empty output means the assessment is complete.
+problems() { jq -r --slurpfile a "$1/assessment.json" -f "$lib/validate.jq" "$1/components.json" | tr -d '\r'; }
+
+cmd_check() {
+  need jq; [ $# -eq 1 ] || die "用法：./secscan check RUN_DIR"
+  run_dir "$1"
+  local p; p=$(problems "$1")
+  if [ -n "$p" ]; then echo "$p"; echo "共 $(echo "$p" | wc -l | tr -d ' ') 個問題"; return 1; fi
+  echo "assessment.json 完整"
+}
+
+cmd_report() {
+  need jq
+  local draft=false
+  if [ "${1:-}" = --draft ]; then draft=true; shift; fi
+  [ $# -eq 1 ] || die "用法：./secscan report [--draft] RUN_DIR"
+  run_dir "$1"
+  local p; p=$(problems "$1")
+  if [ -n "$p" ] && [ "$draft" = false ]; then
+    echo "$p" >&2; die "評估尚未完成，未產生報告（可用 --draft 產生草稿）"
+  fi
+  [ -n "$p" ] || draft=false
+  jq -r --slurpfile a "$1/assessment.json" --slurpfile meta "$1/meta.json" --argjson draft "$draft" \
+    -L "$lib" -f "$lib/report.jq" "$1/components.json" | tr -d '\r' > "$1/report.md.tmp"
+  if [ -f "$1/context.md" ]; then cat "$1/context.md" >> "$1/report.md.tmp"; else echo "未提供。" >> "$1/report.md.tmp"; fi
+  [ "$owner" = "$uid" ] || chown "$owner:$group" "$1/report.md.tmp"
+  mv "$1/report.md.tmp" "$1/report.md"
+  info "報告：$1/report.md$([ "$draft" = true ] && echo '（草稿）' || true)"
+}
+
+cmd=${1:-help}; [ $# -eq 0 ] || shift
+case $cmd in
+  doctor) cmd_doctor ;;
+  update-db) cmd_update_db ;;
+  sbom|scan|all) run_image "$cmd" "$@" ;;
+  check) cmd_check "$@" ;;
+  report) cmd_report "$@" ;;
+  help|-h|--help) usage ;;
+  *) usage >&2; exit 2 ;;
+esac

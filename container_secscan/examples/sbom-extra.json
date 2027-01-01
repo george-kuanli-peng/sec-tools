@@ -1,0 +1,9 @@
+[
+  {
+    "name": "example-tool",
+    "version": "1.2.3",
+    "license": "MIT",
+    "download": "https://example.com/example-tool-1.2.3.tar.gz",
+    "purl": "pkg:generic/example-tool@1.2.3"
+  }
+]
